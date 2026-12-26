@@ -112,6 +112,14 @@
     "file": "fur-elise.musicxml"
   },
   {
+    "id": "air-on-the-g-string",
+    "title": "G線上のアリア",
+    "composer": "J. S. バッハ",
+    "level": "上級",
+    "license": "Public Domain",
+    "file": "air-on-the-g-string.musicxml"
+  },
+  {
     "id": "arpeggio-etude",
     "title": "アルペジオのエチュード",
     "composer": "オリジナル（このアプリ用）",
