@@ -2,7 +2,8 @@
 
 使い方: python3 scripts/gen_library.py
 音符は "音名[#|b]オクターブ:長さ" で書く（例: C4, F#4:h, Bb3:q.）。
-長さ: w=全, h=2分, q=4分, e=8分, s=16分（省略時は q）。末尾の "." は付点。
+長さ: w=全, h=2分, q=4分, e=8分, s=16分, t=32分（省略時は q）。末尾の "." は付点。
+長さの後ろの "~" は次の音へのタイ（例: F#5:w~。省略せず長さを書く）。
 和音は "+" でつなぐ（例: C4+E4+G4:h）。休符は "R:長さ"。小節は "|" で区切る。
 """
 import json
@@ -10,9 +11,10 @@ import os
 import re
 from xml.sax.saxutils import escape
 
-DIV = 4  # 4分音符あたりの divisions
-LEN = {"w": 16, "h": 8, "q": 4, "e": 2, "s": 1}
-TYPE = {"w": "whole", "h": "half", "q": "quarter", "e": "eighth", "s": "16th"}
+UNIT = 8  # 4分音符の長さ（内部では32分音符を1とする）
+DIV = 4  # 4分音符あたりの divisions の既定値（32分音符を使う曲は "divisions": 8 を指定する）
+LEN = {"w": 32, "h": 16, "q": 8, "e": 4, "s": 2, "t": 1}
+TYPE = {"w": "whole", "h": "half", "q": "quarter", "e": "eighth", "s": "16th", "t": "32nd"}
 STEPS = "CDEFGAB"
 SEMITONE = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 # 調号（シャープ/フラットの数）で変化する音の順番
@@ -83,18 +85,20 @@ def parse_pitch(text):
 
 
 def parse_voice(text, measure_length):
-    """小節ごとに [(音のリスト, 長さ, 種類, 付点)] を返す。音のリストが空なら休符"""
+    """小節ごとに [(音のリスト, 長さ, 種類, 付点, 次の音へのタイ)] を返す。音のリストが空なら休符"""
     measures = []
     for m in text.split("|"):
         events = []
         for tok in m.split():
             pitches, _, length = tok.partition(":")
             length = length or "q"
+            tied = length.endswith("~")
+            length = length.rstrip("~")
             dotted = length.endswith(".")
             base = length.rstrip(".")
             dur = LEN[base] * (3 if dotted else 2) // 2
             notes = [] if pitches == "R" else [parse_pitch(p) for p in pitches.split("+")]
-            events.append((notes, dur, TYPE[base], dotted))
+            events.append((notes, dur, TYPE[base], dotted, tied))
         assert sum(e[1] for e in events) == measure_length, f"小節の長さが不正: {m}"
         measures.append(events)
     return measures
@@ -105,20 +109,46 @@ def transpose_octave(text, octaves):
     return re.sub(r"([A-G][#b]?)(-?\d)", lambda m: f"{m.group(1)}{int(m.group(2)) + octaves}", text)
 
 
-def event_xml(event, staff, voice, alters):
-    notes, dur, typ, dotted = event
+def voice_xml(measures, staff, voice, alters, divisions):
+    """parse_voice の結果を、小節ごとの MusicXML の文字列にする"""
+    result = []
+    tie_stop = False
+    for events in measures:
+        current = {}  # この小節で直前に付いた変化（(音名, オクターブ) ごと）
+        xml = []
+        for event in events:
+            xml.append(event_xml(event, staff, voice, alters, current, tie_stop, divisions))
+            tie_stop = event[4]
+        result.append("".join(xml))
+    assert not tie_stop, "最後の音にタイが付いている"
+    return result
+
+
+def event_xml(event, staff, voice, alters, current, tie_stop, divisions):
+    notes, length, typ, dotted, tie_start = event
+    assert length * divisions % UNIT == 0, "divisions が足りない"
+    dur = length * divisions // UNIT
     dot = "<dot/>" if dotted else ""
-    tail = f"<duration>{dur}</duration><voice>{voice}</voice><type>{typ}</type>{dot}"
+    ties = [t for t, on in (("stop", tie_stop), ("start", tie_start)) if on]
+    tie = "".join(f'<tie type="{t}"/>' for t in ties)
+    tied = "".join(f'<tied type="{t}"/>' for t in ties)
+    notations = f"<notations>{tied}</notations>" if ties else ""
+    tail = f"<duration>{dur}</duration>{tie}<voice>{voice}</voice><type>{typ}</type>{dot}"
     if not notes:
+        assert not ties, "休符にタイは付けられない"
         return f"<note><rest/>{tail}<staff>{staff}</staff></note>"
     xml = []
     for i, (step, alter, octave) in enumerate(notes):
         chord = "<chord/>" if i > 0 else ""
         alter_xml = f"<alter>{alter}</alter>" if alter else ""
-        accidental = f"<accidental>{ACCIDENTAL[alter]}</accidental>" if alter != alters.get(step, 0) else ""
+        # 調号と違う音と、同じ小節内で変化を元に戻す音に臨時記号を付ける
+        key_alter = alters.get(step, 0)
+        needs_accidental = alter != key_alter or alter != current.get((step, octave), key_alter)
+        accidental = f"<accidental>{ACCIDENTAL[alter]}</accidental>" if needs_accidental and not tie_stop else ""
+        current[(step, octave)] = alter
         xml.append(
             f"<note>{chord}<pitch><step>{step}</step>{alter_xml}<octave>{octave}</octave></pitch>"
-            f"{tail}{accidental}<staff>{staff}</staff></note>"
+            f"{tail}{accidental}<staff>{staff}</staff>{notations}</note>"
         )
     return "".join(xml)
 
@@ -126,17 +156,20 @@ def event_xml(event, staff, voice, alters):
 def song_xml(song):
     beats, beat_type = song.get("time", (4, 4))
     fifths = song.get("fifths", 0)
-    measure_length = beats * DIV * 4 // beat_type
+    divisions = song.get("divisions", DIV)
+    measure_length = beats * UNIT * 4 // beat_type
     alters = key_alters(fifths)
     rh = parse_voice(song["rh"], measure_length)
     lh = parse_voice(song["lh"], measure_length)
     assert len(rh) == len(lh), song["id"]
+    rh = voice_xml(rh, 1, 1, alters, divisions)
+    lh = voice_xml(lh, 2, 5, alters, divisions)
     measures = []
     for i, (r, l) in enumerate(zip(rh, lh)):
         parts = [f'<measure number="{i + 1}">']
         if i == 0:
             parts.append(
-                f"<attributes><divisions>{DIV}</divisions><key><fifths>{fifths}</fifths></key>"
+                f"<attributes><divisions>{divisions}</divisions><key><fifths>{fifths}</fifths></key>"
                 f"<time><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time><staves>2</staves>"
                 '<clef number="1"><sign>G</sign><line>2</line></clef>'
                 '<clef number="2"><sign>F</sign><line>4</line></clef></attributes>'
@@ -144,9 +177,9 @@ def song_xml(song):
                 f'<per-minute>{song["tempo"]}</per-minute></metronome></direction-type>'
                 f'<sound tempo="{song["tempo"]}"/></direction>'
             )
-        parts += [event_xml(e, 1, 1, alters) for e in r]
-        parts.append(f"<backup><duration>{measure_length}</duration></backup>")
-        parts += [event_xml(e, 2, 5, alters) for e in l]
+        parts.append(r)
+        parts.append(f"<backup><duration>{measure_length * divisions // UNIT}</duration></backup>")
+        parts.append(l)
         if i == len(rh) - 1:
             parts.append('<barline location="right"><bar-style>light-heavy</bar-style></barline>')
         parts.append("</measure>")
@@ -355,6 +388,60 @@ SONGS.append({
     "time": (3, 8),
     "rh": " | ".join(r for r, _ in _ELISE),
     "lh": " | ".join(l for _, l in _ELISE),
+})
+
+# G線上のアリア（J. S. バッハ、管弦楽組曲第3番 BWV 1068 第2曲。パブリックドメイン）。
+# 右手は第1ヴァイオリン、左手は通奏低音の原曲どおりの音（ニ長調）。くり返しと装飾音は省く
+_AIR_RH = [
+    "F#5:w~",
+    "F#5:e B5:s G5:s E5:s D5:s C#5:s D5:s C#5 A4",
+    "A5:h~ A5:s F#5:s C5:s B4:s E5:s D#5:s A5:s G5:s",
+    "G5:h~ G5:s E5:s B4:s A4:s D5:s C#5:s G5:s F#5:s",
+    "F#5:q. G#5:s A5:s D5:e D5:t E5:t F#5:s~ F#5:s E5:s E5:s D5:s",
+    "C#5:s B4:s B4:t C#5:t D5:s~ D5:e C#5:s B4:s A4:h",
+    "C#5:q~ C#5:s D5:t C#5:t B4:t C#5:t A4:s A5:q. C5:e",
+    "B4:e B5:e~ B5:s A5:s G5:s F#5:s G5:q~ G5:t F#5:t E5:t D5:t C#5:s B4:s",
+    "A#4:s B4:s C#5:e~ C#5:s D5:s E5:e~ E5:s F#5:s G5:e~ G5:e F#5:e",
+    "E5:s D5:s C#5:s B4:s C#5:s D5:t E5:t D5:e B4:h",
+    "D5:q~ D5:s F#5:s E5:s D5:s B5:q~ B5:e A5:s G#5:s",
+    "E5:s A5:s A4:e B4:e. C#5:t D5:t C#5:e. B4:s A4",
+    "D5:q. F#5:s E5:s E5:q. G5:s F#5:s",
+    "F#5:q. A5:s G5:s G5:h",
+    "A4:q~ A4:s C#5:s E5:s G5:s G5:s E5:s F#5:e~ F#5:e~ F#5:s G5:t A5:t",
+    "D5:q~ D5:s F#5:s A5:s C6:s B5:q. D5:e",
+    "C#5:s E5:s G5 B4:e A4:e E5:s F#5:t G5:t~ G5:s F#5:e E5:s",
+    "D5:t C#5:t B4:e C#5:s D5:e C#5:s D5:s D5:h",
+]
+_AIR_LH = [
+    "D3:e D4:e C#4:e C#3:e B2:e B3:e A3:e A2:e",
+    "G2:e G3:e G#3:e G#2:e A2:e A3:e G3:e G2:e",
+    "F#2:e F#3:e E3:e E2:e D#2:e D#3:e B2:e B3:e",
+    "E2:e E3:e D3:e D2:e C#2:e C#3:e A2:e A3:e",
+    "D3:e D4:e C#4:e C#3:e B2:e B3:e G#3:e E3:e",
+    "A3:e D3:e E3:e E2:e A2:h",
+    "A2:e A3:e G3:e G2:e F#2:e F#3:e E3:e E2:e",
+    "D#2:e D#3:e F#3:e B2:e E3:e E4:e D4:e D3:e",
+    "C#3:e C#4:e B3:e B2:e A#2:e B2:e C#3:e A#2:e",
+    "B2:e G3:e E3:e F#3:e B2:e B3:e A3:e A2:e",
+    "G#2:e G#3:e F#3:e F#2:e E2:e E3:e D3:e D2:e",
+    "C#2:e C#3:e D3:e E3:e A2:e A3:e G3:e G2:e",
+    "F#2:e F#3:e G3:e G2:e G#2:e G#3:e A3:e A2:e",
+    "A#2:e A#3:e B3:e B2:e E3:e E4:e D4:e D3:e",
+    "C#3:e C#4:e A3:e C#4:e D4:e D3:e C3:e C4:e",
+    "B3:e B2:e A2:e A3:e G3:e G2:e F#2:e F#3:e",
+    "E3:e E2:e D2:e D3:e C#3:e A2:e D3:e G3:e",
+    "A3:e G3:e A3:e A2:e D2:h",
+]
+SONGS.append({
+    "id": "air-on-the-g-string",
+    "title": "G線上のアリア",
+    "composer": "J. S. バッハ",
+    "level": "上級",
+    "tempo": 52,
+    "fifths": 2,
+    "divisions": 8,
+    "rh": " | ".join(_AIR_RH),
+    "lh": " | ".join(_AIR_LH),
 })
 
 # アルペジオのエチュード（このアプリのオリジナル、CC0）。ニ長調。
